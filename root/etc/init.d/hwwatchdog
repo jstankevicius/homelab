@@ -1,0 +1,32 @@
+#!/sbin/openrc-run
+# shellcheck shell=sh
+
+description="Keep resetting the hardware watchdog, so a hung kernel reboots"
+
+: "${timeout:=60}"
+: "${interval:=10}"
+pidfile=/run/hwwatchdog.pid
+
+depend() {
+    need dev
+    after udev-settle hwdrivers
+}
+
+start() {
+    if [ ! -c /dev/watchdog ]; then
+        ewarn "No hardware watchdog (/dev/watchdog): a hung server needs a power cycle"
+        return 0
+    fi
+    ebegin "Starting the hardware watchdog (${timeout}s timeout)"
+    start-stop-daemon --start --background --make-pidfile --pidfile "$pidfile" \
+        --exec /sbin/watchdog -- -F -T "$timeout" -t "$interval" /dev/watchdog
+    eend $?
+}
+
+stop() {
+    [ -f "$pidfile" ] || return 0
+    ebegin "Stopping the hardware watchdog"
+    # On SIGTERM busybox watchdog disarms the timer before exiting.
+    start-stop-daemon --stop --pidfile "$pidfile" --exec /sbin/watchdog
+    eend $?
+}

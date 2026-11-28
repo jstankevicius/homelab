@@ -1,2 +1,2 @@
-127.0.0.1   frood localhost
-::1         frood localhost
+127.0.0.1   alpine localhost
+::1         alpine localhost

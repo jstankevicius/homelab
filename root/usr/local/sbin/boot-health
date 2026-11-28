@@ -1,0 +1,212 @@
+#!/bin/sh
+# boot-health: decide whether a newly installed image is good.
+#
+# install-image copies new images to the USB stick with a boot counter
+# (alpine.X+3.efi). On each boot systemd-boot lowers the counter and tells
+# us which file it booted through the LoaderBootCountPath EFI variable. If
+# the checks pass we mark the image good by dropping the counter from its
+# name. If they fail we use up its tries and reboot, and systemd-boot falls
+# back to the newest good image. Images already marked good are never
+# rebooted, whatever the checks say.
+set -u
+
+ESP=/media/usb
+EFIVARS=/sys/firmware/efi/efivars
+COUNT_VAR=$EFIVARS/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
+STATUS=/run/boot-health
+# On the USB stick, so logs of a failed trial survive the reboot. A trial
+# keeps trial.log up to date; if the boot dies, the next one files it away.
+LOGDIR=$ESP/persist/boot-health
+KEEP_LOGS=10
+
+# Overridable in /etc/conf.d/boot-health.
+: "${BOOT_HEALTH_TIMEOUT:=600}"
+: "${BOOT_HEALTH_INTERVAL:=10}"
+: "${BOOT_HEALTH_INTERNET:=1.1.1.1}"
+: "${TAILSCALE_STATE:=/media/usb/persist/tailscaled.state}"
+
+log() {
+    logger -t boot-health "$*" 2>/dev/null
+    echo "boot-health: $*" >&2
+}
+
+set_status() { echo "$*" > "$STATUS"; }
+
+# Prints the path of the image file this boot is a trial of, if it is one.
+trial_image() {
+    if [ -d "$EFIVARS" ] && [ -z "$(ls -A "$EFIVARS" 2>/dev/null)" ]; then
+        mount -t efivarfs -o ro efivarfs "$EFIVARS" 2>/dev/null
+    fi
+    [ -f "$COUNT_VAR" ] || return 1
+    # 4 bytes of attributes, then a UTF-16 path like \EFI\Linux\alpine.X+2-1.efi.
+    path=$ESP$(tail -c +5 "$COUNT_VAR" | tr -d '\000' | tr '\\' '/')
+    # Already renamed: this boot was marked good or bad earlier on.
+    [ -f "$path" ] || return 1
+    echo "$path"
+}
+
+check_lan() {
+    gw=$(ip route show default 2>/dev/null | awk '{print $3; exit}')
+    [ -n "$gw" ] && ping -c 1 -W 2 "$gw" > /dev/null 2>&1
+}
+
+check_ssh() {
+    netstat -ltn 2>/dev/null | awk '{print $4}' | grep -q ':22$'
+}
+
+check_internet() {
+    ping -c 1 -W 3 "$BOOT_HEALTH_INTERNET" > /dev/null 2>&1
+}
+
+check_tailscale() {
+    # Never set up on this USB stick: nothing to check.
+    [ -s "$TAILSCALE_STATE" ] || return 0
+    state=$(tailscale status --json 2>/dev/null |
+        sed -n 's/.*"BackendState": *"\([A-Za-z]*\)".*/\1/p' | head -n 1)
+    case "$state" in
+        # Stopped is `tailscale down`, NeedsMachineAuth waits on the admin:
+        # neither is the image's fault.
+        Running|Stopped|NeedsMachineAuth) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Sets $failed to the failing checks, and $offline if the internet (and so
+# Tailscale) couldn't be checked.
+run_checks() {
+    failed= offline=
+    check_lan || failed="$failed lan"
+    check_ssh || failed="$failed ssh"
+    if check_internet; then
+        check_tailscale || failed="$failed tailscale"
+    else
+        offline=1
+    fi
+}
+
+# What a failed boot looks like, for working out why afterwards.
+snapshot() {
+    {
+        echo "image: $1"
+        echo "time: $(date)  uptime: $(cut -d' ' -f1 /proc/uptime)s"
+        echo "failing:${failed:- none}${offline:+ (no internet)}"
+        for cmd in "rc-status -a" "rc-status --crashed" "ip addr" "ip route" \
+            "netstat -ltn" "tailscale status" "df -h" "free -m"; do
+            echo; echo "### $cmd"; $cmd 2>&1
+        done
+        echo; echo "### dmesg"; dmesg 2>&1 | tail -n 200
+        echo; echo "### /var/log/messages"; tail -n 300 /var/log/messages 2>&1
+    } > "$LOGDIR/trial.log.new" 2>&1
+    mv "$LOGDIR/trial.log.new" "$LOGDIR/trial.log"
+    sync
+}
+
+# Moves trial.log aside as $1-<image>-<time>.log, keeping the newest logs.
+file_log() {
+    [ -f "$LOGDIR/trial.log" ] || return 0
+    img=$(sed -n '1s/^image: //p' "$LOGDIR/trial.log")
+    img=${img%.efi}
+    dest="$LOGDIR/$1-${img%%+*}-$(date +%Y%m%d-%H%M%S).log"
+    mv "$LOGDIR/trial.log" "$dest"
+    ls -1t "$LOGDIR"/*-*.log 2>/dev/null | tail -n +$((KEEP_LOGS + 1)) |
+        while read -r old; do rm -f "$old"; done
+    sync
+    echo "$dest"
+}
+
+mark_good() {
+    good="${1%%+*}.efi"
+    mv "$1" "$good" && sync
+    log "marked ${good##*/} good"
+    set_status "good: ${good##*/} passed its checks and is now a fallback image"
+}
+
+mark_bad() {
+    case "${1##*+}" in
+        *-*) done=${1##*-}; done=${done%.efi} ;;
+        *) done=0 ;;
+    esac
+    bad="${1%%+*}+0-$done.efi"
+    mv "$1" "$bad" && sync
+    log "marked ${bad##*/} bad"
+}
+
+cmd_run() {
+    mkdir -p "$LOGDIR"
+    if saved=$(file_log unfinished) && [ -n "$saved" ]; then
+        log "an earlier trial boot never finished; its last state is in $saved"
+    fi
+    if ! image=$(trial_image); then
+        set_status "not a trial boot: the image is already marked good"
+        return 0
+    fi
+    name=${image##*/}
+    log "trial boot of $name, checking for ${BOOT_HEALTH_TIMEOUT}s"
+    start=$(cut -d. -f1 /proc/uptime)
+    waiting= last_snapshot=-60
+    while :; do
+        run_checks
+        if [ -z "$failed" ] && [ -z "$offline" ]; then
+            mark_good "$image"
+            rm -f "$LOGDIR/trial.log"
+            return 0
+        fi
+        elapsed=$(( $(cut -d. -f1 /proc/uptime) - start ))
+        if [ "$elapsed" -ge "$BOOT_HEALTH_TIMEOUT" ]; then
+            if [ -n "$failed" ]; then
+                log "$name failed:$failed; rebooting into the previous image"
+                snapshot "$name"
+                saved=$(file_log failed)
+                set_status "failed: $name failed:$failed (log: $saved)"
+                mark_bad "$image"
+                reboot
+                sleep 120
+                reboot -f
+                return 1
+            fi
+            # Only the internet is missing. That's no reason to roll back,
+            # but nor is it proof that Tailscale works: wait for it.
+            if [ -z "$waiting" ]; then
+                log "$name passes, but there's no internet to check Tailscale with; waiting"
+                waiting=1
+            fi
+        fi
+        set_status "trial: $name, ${elapsed}s in, failing:${failed:- none}${offline:+ (no internet)}"
+        if [ $((elapsed - last_snapshot)) -ge 60 ]; then
+            snapshot "$name"
+            last_snapshot=$elapsed
+        fi
+        sleep "$BOOT_HEALTH_INTERVAL"
+    done
+}
+
+cmd_status() {
+    if [ -f "$STATUS" ]; then cat "$STATUS"; else echo "boot-health has not run"; fi
+    run_checks
+    for c in lan ssh tailscale; do
+        case " $failed " in *" $c "*) r=FAIL ;; *) r=ok ;; esac
+        [ "$c" = tailscale ] && [ -n "$offline" ] && r="unknown (no internet)"
+        echo "  $c: $r"
+    done
+    logs=$(ls -1t "$LOGDIR"/*-*.log 2>/dev/null)
+    if [ -n "$logs" ]; then
+        echo
+        echo "Logs of failed and unfinished trials, newest first:"
+        echo "$logs" | sed 's/^/  /'
+    fi
+}
+
+cmd_mark_good() {
+    image=$(trial_image) || { echo "Not a trial boot: nothing to mark."; return 0; }
+    mark_good "$image"
+}
+
+case "${1:-}" in
+    run) cmd_run ;;
+    status) cmd_status ;;
+    mark-good) cmd_mark_good ;;
+    *)
+        echo "Usage: boot-health status|mark-good|run" >&2
+        exit 1
+        ;;
+esac

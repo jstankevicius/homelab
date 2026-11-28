@@ -1,0 +1,6 @@
+# Docker's data lives on the persistent disk, never on the RAM rootfs.
+rc_need="datadisk"
+
+# The rootfs is the initramfs, which can't be pivot_root'ed away from, so runc
+# has to fall back to MS_MOVE.
+export DOCKER_RAMDISK=true

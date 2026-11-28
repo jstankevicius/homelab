@@ -1,0 +1,15 @@
+#!/sbin/openrc-run
+# shellcheck shell=sh
+
+description="Mark a newly installed image good, or reboot into the previous one"
+
+command=/usr/local/sbin/boot-health
+command_args=run
+command_background=true
+pidfile=/run/boot-health.pid
+
+depend() {
+    # The USB stick, to rename the image; efivarfs comes with sysfs.
+    need localmount
+    after sysfs
+}

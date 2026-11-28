@@ -1,0 +1,6 @@
+# How long a new image gets to pass its checks before it's rolled back.
+BOOT_HEALTH_TIMEOUT=600
+BOOT_HEALTH_INTERVAL=10
+# Pinged to tell "no internet" apart from "Tailscale is broken".
+BOOT_HEALTH_INTERNET=1.1.1.1
+export BOOT_HEALTH_TIMEOUT BOOT_HEALTH_INTERVAL BOOT_HEALTH_INTERNET

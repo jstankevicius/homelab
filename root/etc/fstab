@@ -1,1 +1,2 @@
 UUID=B61B-19E7  /media/usb	vfat	noatime,rw,fmask=177 0 0
+LABEL=data      /data		ext4	noatime,nofail 0 0

@@ -1,0 +1,244 @@
+#!/bin/sh
+# sysconf: carry changes made on the live system back to the image's git repo.
+#
+# The image is built from the repo's root/ folder. A pristine copy of that
+# folder is kept in /usr/share/sysconf/base, so local edits can be diffed
+# against it, and three-way merged onto the latest branch when pushing.
+set -eu
+
+R=${SYSCONF_ROOT:-} # Only set when testing outside the image.
+SHARE=$R/usr/share/sysconf
+BASE=$SHARE/base
+MANIFEST=$SHARE/manifest
+SECRETS=$SHARE/secrets
+IGNORE=$R/etc/sysconf/ignore
+TRACK=$R/run/sysconf/track
+
+REMOTE=
+BRANCH=main
+# shellcheck source=/dev/null
+[ -f "$R/etc/sysconf.conf" ] && . "$R/etc/sysconf.conf"
+
+usage() {
+    cat <<EOF
+Usage: sysconf <command>
+
+  status            List tracked files changed since the image was built,
+                    plus untracked changes under /etc
+  diff [PATH...]    Show changes to tracked files
+  add PATH...       Start tracking files (directories are added recursively)
+  push -m MESSAGE   Merge tracked changes onto $BRANCH and push to the repo
+  unsaved           Like status, but quiet and exits 1 if anything would be
+                    lost by rebooting (used by update)
+
+Tracked files are everything under the repo's root/ folder, plus files added
+with \`sysconf add\` since boot. Secrets from secrets/ are never tracked.
+EOF
+}
+
+die() { echo "sysconf: $*" >&2; exit 1; }
+
+is_secret() { [ -f "$SECRETS" ] && grep -qxF "$1" "$SECRETS"; }
+
+is_ignored() {
+    [ -f "$IGNORE" ] || return 1
+    while read -r pat; do
+        case "$pat" in ''|'#'*) continue ;; esac
+        # shellcheck disable=SC2254
+        case "$1" in $pat) return 0 ;; esac
+    done < "$IGNORE"
+    return 1
+}
+
+# Absolute paths (as seen on the live system) of all tracked files.
+tracked() {
+    {
+        (cd "$BASE" && find . -type f | sed 's|^\.||')
+        [ -f "$TRACK" ] && cat "$TRACK"
+    } | sort -u
+}
+
+# Prints "M path", "A path" or "D path" for each changed tracked file.
+changes() {
+    tracked | while read -r p; do
+        if [ ! -e "$R$p" ]; then
+            [ -e "$BASE$p" ] && echo "D $p"
+        elif [ ! -e "$BASE$p" ]; then
+            echo "A $p"
+        elif ! cmp -s "$BASE$p" "$R$p"; then
+            echo "M $p"
+        fi
+    done
+}
+
+# Files under /etc that are new or changed since build, and not tracked.
+untracked() {
+    cur=$(mktemp)
+    (cd "$R/" && find etc -type f -exec sha256sum {} + | sort -k2) > "$cur"
+    tr=$(mktemp)
+    tracked > "$tr"
+    comm -13 "$MANIFEST" "$cur" | cut -c67- | sed 's|^|/|' | while read -r p; do
+        grep -qxF "$p" "$tr" && continue
+        is_secret "$p" && continue
+        is_ignored "$p" && continue
+        echo "$p"
+    done
+    rm -f "$cur" "$tr"
+}
+
+cmd_status() {
+    c=$(changes)
+    u=$(untracked)
+    if [ -z "$c" ] && [ -z "$u" ]; then
+        echo "No changes since the image was built."
+        return
+    fi
+    if [ -n "$c" ]; then
+        echo "Tracked changes (sysconf push to save them):"
+        echo "$c" | sed 's/^/  /'
+    fi
+    if [ -n "$u" ]; then
+        [ -n "$c" ] && echo
+        echo "Untracked changes under /etc (sysconf add to track them):"
+        echo "$u" | sed 's/^/  ? /'
+    fi
+}
+
+cmd_unsaved() {
+    [ -z "$(changes)" ] && [ -z "$(untracked)" ] && return 0
+    cmd_status
+    return 1
+}
+
+cmd_diff() {
+    changes | while read -r st p; do
+        if [ $# -gt 0 ]; then
+            match=
+            for want in "$@"; do
+                case "$p" in "$want"|"$want"/*) match=1 ;; esac
+            done
+            [ -n "$match" ] || continue
+        fi
+        a=$BASE$p; b=$R$p
+        [ "$st" = A ] && a=/dev/null
+        [ "$st" = D ] && b=/dev/null
+        diff -u -L "a$p" -L "b$p" "$a" "$b" || true
+    done
+}
+
+cmd_add() {
+    [ $# -gt 0 ] || die "add: no paths given"
+    mkdir -p "${TRACK%/*}"
+    for arg in "$@"; do
+        [ -e "$arg" ] || die "add: $arg does not exist"
+        find "$arg" -type f | while read -r f; do
+            p=$(readlink -f "$f")
+            p=${p#"$R"}
+            if is_secret "$p"; then
+                echo "sysconf: skipping $p: it comes from secrets/" >&2
+                continue
+            fi
+            echo "$p" >> "$TRACK"
+            echo "tracking $p"
+        done
+    done
+}
+
+cmd_push() {
+    msg=
+    while getopts m: opt; do
+        case $opt in
+            m) msg=$OPTARG ;;
+            *) usage >&2; exit 1 ;;
+        esac
+    done
+    [ -n "$msg" ] || die "push: a commit message is required (-m)"
+    [ -n "$REMOTE" ] || die "push: no REMOTE set in /etc/sysconf.conf"
+
+    list=$(changes)
+    [ -n "$list" ] || { echo "Nothing to push."; return; }
+
+    work=$(mktemp -d /tmp/sysconf.XXXXXX)
+    repo=$work/repo
+    echo "Cloning $REMOTE ($BRANCH)"
+    git clone -q --branch "$BRANCH" "$REMOTE" "$repo" || { rm -rf "$work"; die "push: clone failed"; }
+
+    echo "$list" | {
+        while read -r st p; do
+            live=$R$p; base=$BASE$p; dest=$repo/root$p
+            case $st in
+            D)
+                if [ ! -e "$dest" ]; then
+                    :
+                elif cmp -s "$dest" "$base"; then
+                    git -C "$repo" rm -q "root$p"
+                else
+                    echo "CONFLICT $p: deleted here, changed on $BRANCH" >&2
+                    echo "$p" >> "$work/conflicts"
+                fi
+                ;;
+            M|A)
+                mkdir -p "${dest%/*}"
+                [ "$st" = A ] && base=/dev/null
+                if [ -e "$dest" ] && ! cmp -s "$dest" "$live"; then
+                    if ! git merge-file -L "$BRANCH" -L image -L live \
+                            "$dest" "$base" "$live"; then
+                        echo "CONFLICT $p: conflict markers left in root$p" >&2
+                        echo "$p" >> "$work/conflicts"
+                    fi
+                else
+                    cp "$live" "$dest"
+                fi
+                if [ -x "$live" ]; then chmod +x "$dest"; else chmod -x "$dest"; fi
+                ;;
+            esac
+        done
+    }
+
+    if [ -s "$work/conflicts" ]; then
+        cat >&2 <<EOF
+
+sysconf: changes on $BRANCH conflict with local edits. Nothing was pushed.
+Resolve the conflicts in $repo, then commit and push from there:
+
+  cd $repo && git add -A root && git commit -m '$msg' && git push origin HEAD:$BRANCH
+EOF
+        exit 1
+    fi
+
+    git -C "$repo" add -A root
+    if git -C "$repo" diff --cached --quiet; then
+        echo "$BRANCH already has these changes."
+    else
+        host=$(hostname)
+        git -C "$repo" -c user.name="root@$host" -c user.email="root@$host" \
+            commit -q -m "$msg"
+        git -C "$repo" --no-pager show --stat --format='%h %s' HEAD
+        git -C "$repo" push -q origin "HEAD:$BRANCH" || {
+            echo "sysconf: push failed; the commit is in $repo" >&2
+            exit 1
+        }
+        echo "Pushed to $BRANCH."
+    fi
+
+    # The pushed state is the new baseline, so status and diff come up clean.
+    echo "$list" | while read -r st p; do
+        if [ "$st" = D ]; then
+            rm -f "$BASE$p"
+        else
+            mkdir -p "${BASE%/}$(dirname "$p")"
+            cp -p "$R$p" "$BASE$p"
+        fi
+    done
+    rm -rf "$work"
+}
+
+case "${1:-}" in
+    status) shift; cmd_status "$@" ;;
+    unsaved) shift; cmd_unsaved ;;
+    diff) shift; cmd_diff "$@" ;;
+    add) shift; cmd_add "$@" ;;
+    push) shift; cmd_push "$@" ;;
+    ""|-h|--help|help) usage ;;
+    *) usage >&2; exit 1 ;;
+esac

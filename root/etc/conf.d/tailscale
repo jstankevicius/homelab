@@ -1,1 +1,3 @@
+# Kept on the USB stick, so the node keeps its identity across reboots and
+# image updates.
 TAILSCALED_OPTS="-state /media/usb/persist/tailscaled.state"

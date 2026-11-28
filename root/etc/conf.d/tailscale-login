@@ -1,0 +1,4 @@
+# Extra flags for the first `tailscale up`, e.g. "--ssh --accept-dns=false".
+# They only apply when logging in with the auth key: afterwards Tailscale keeps
+# its settings in its saved state.
+TAILSCALE_UP_OPTS=""

@@ -1,0 +1,76 @@
+#!/bin/sh
+# install-image: put a new image on the USB stick for a trial boot.
+#
+# The image is copied to EFI/Linux/ with a boot counter, so systemd-boot tries
+# it at most $TRIES times; boot-health drops the counter once it's working.
+# Kept on the stick: the image that's running now, and the newest other image
+# marked good. Everything else is removed first, to make room.
+set -eu
+
+ESP=/media/usb
+DIR=$ESP/EFI/Linux
+LOADER=/usr/lib/systemd/boot/efi/systemd-bootx64.efi
+LOADER_CONF=/usr/local/share/boot/loader.conf
+TRIES=3
+
+die() { echo "install-image: $*" >&2; exit 1; }
+
+[ $# -eq 1 ] || die "usage: install-image alpine.YYYYMMDDNN.efi"
+src=$1
+[ -f "$src" ] || die "$src does not exist"
+new=$(basename "$src" .efi)
+case "$new" in
+    alpine.[0-9]*) ;;
+    *) die "$src is not named like alpine.YYYYMMDDNN.efi" ;;
+esac
+case "$new" in *+*) die "$src already has a boot counter in its name" ;; esac
+mountpoint -q "$ESP" || die "the USB stick is not mounted at $ESP"
+
+running=$(basename "$(cat /etc/image-release)" .efi)
+[ "$new" != "$running" ] || die "$new is the image running now: build a new one"
+
+# Sticks flashed before systemd-boot booted the image directly.
+if [ ! -f "$ESP/loader/loader.conf" ]; then
+    echo "Installing systemd-boot"
+    mkdir -p "$ESP/loader" "$ESP/EFI/BOOT"
+    cp "$LOADER" "$ESP/EFI/BOOT/BOOTX64.EFI.new"
+    sync
+    mv "$ESP/EFI/BOOT/BOOTX64.EFI.new" "$ESP/EFI/BOOT/BOOTX64.EFI"
+    cp "$LOADER_CONF" "$ESP/loader/loader.conf"
+fi
+mkdir -p "$DIR"
+
+base() { b=${1##*/}; b=${b%.efi}; echo "${b%%+*}"; }
+
+# The newest image marked good (no counter), other than the running one.
+fallback=
+for f in "$DIR"/alpine.*.efi; do
+    [ -e "$f" ] || continue
+    case "${f##*/}" in *+*) continue ;; esac
+    b=$(base "$f")
+    [ "$b" = "$running" ] && continue
+    fallback=$b # The glob is sorted, so the last one wins.
+done
+
+for f in "$DIR"/alpine.*.efi "$DIR"/.incoming; do
+    [ -e "$f" ] || continue
+    b=$(base "$f")
+    if [ "$b" = "$running" ] || [ "$b" = "$fallback" ]; then
+        echo "Keeping ${f##*/}"
+        continue
+    fi
+    echo "Removing ${f##*/}"
+    rm -f "$f"
+done
+
+size=$(wc -c < "$src")
+free=$(( $(df -Pk "$ESP" | awk 'NR == 2 {print $4}') * 1024 ))
+[ "$size" -lt "$free" ] || die "not enough room on the USB stick ($size bytes needed, $free free)"
+
+# Copy under a name systemd-boot ignores, then rename, so a half-written
+# image is never booted.
+cp "$src" "$DIR/.incoming"
+sync
+mv "$DIR/.incoming" "$DIR/$new+$TRIES.efi"
+sync
+echo "Installed $new for a trial boot ($TRIES tries). Reboot to try it."

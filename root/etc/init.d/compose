@@ -1,0 +1,47 @@
+#!/sbin/openrc-run
+# shellcheck shell=sh
+
+description="Docker Compose stacks in /etc/compose"
+
+depend() {
+    need docker
+}
+
+stacks() {
+    for dir in /etc/compose/*/; do
+        [ -d "$dir" ] && echo "${dir%/}"
+    done
+}
+
+wait_for_docker() {
+    i=0
+    until docker info > /dev/null 2>&1; do
+        i=$((i + 1))
+        [ $i -ge 60 ] && return 1
+        sleep 1
+    done
+}
+
+start() {
+    ebegin "Waiting for Docker"
+    wait_for_docker
+    eend $? "Docker did not become ready" || return 1
+
+    rc=0
+    for dir in $(stacks); do
+        ebegin "Starting compose stack ${dir##*/}"
+        (cd "$dir" && docker compose -p "${dir##*/}" up -d --remove-orphans --quiet-pull)
+        eend $? || rc=1
+    done
+    return $rc
+}
+
+stop() {
+    rc=0
+    for dir in $(stacks); do
+        ebegin "Stopping compose stack ${dir##*/}"
+        (cd "$dir" && docker compose -p "${dir##*/}" stop)
+        eend $? || rc=1
+    done
+    return $rc
+}

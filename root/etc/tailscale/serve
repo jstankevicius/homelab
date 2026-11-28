@@ -1,0 +1,7 @@
+# What `tailscale serve` publishes on the tailnet, one per line: the arguments
+# to `tailscale serve --bg`. Applied at boot by the tailscale-serve service,
+# replacing whatever was configured before, so this file is the whole config.
+# Needs HTTPS certificates turned on in the tailnet's admin console (DNS page).
+
+# Dozzle at https://alpine.<tailnet>.ts.net/
+--https=443 http://127.0.0.1:8080

@@ -1,63 +1,27 @@
 # Base system
 linux-lts
-zfs-lts
 linux-firmware-none
+amd-ucode
+intel-ucode
 alpine-base
-util-linux
-iproute2
-nftables
-ethtool
-kbd-bkeymaps
+eudev
+e2fsprogs
 ca-certificates
 tzdata
 
-# Daemons and services
-dhcpcd
-openresolv
+# Services
 openntpd
 openssh
-mosh-server
-smartmontools
+
+# Boot loader, so install-image can set up a USB stick
+systemd-boot
+
+# Networking
 tailscale
-ssmtp
-cronie
-ksmbd-tools
 
-# Filesystems and devices
-eudev
-nvme-cli
-dosfstools
-e2fsprogs
-gptfdisk
-sgdisk
-zfs
-zfs-utils-py
-zfs-udev
-ntfs-3g
-usbutils
-efivar
-efibootmgr
+# Containers
+docker
+docker-cli-compose
 
-# Tools
-tar
-wget
-joe
-python3
-strace
-tmux
-htop
-iotop
-rsync
-tcpdump
-tree
-pv
-ncdu
-file
-curl
-moreutils
+# Config round-tripping (sysconf)
 git
-findutils
-plocate
-less
-sqlite
-restic

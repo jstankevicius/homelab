@@ -1,0 +1,49 @@
+# Dozzle: live logs, stats and health of every container, in the browser.
+# It reaches Docker only through a proxy that allows read-only API calls, and
+# listens on localhost; /etc/tailscale/serve publishes it on the tailnet.
+
+services:
+  socket-proxy:
+    # Rebuilt weekly under the same tag (see the image's README).
+    image: tecnativa/docker-socket-proxy:3.4
+    restart: unless-stopped
+    environment:
+      # GET and HEAD only (POST stays off): list and inspect containers,
+      # read logs, stats and events, and system info.
+      CONTAINERS: 1
+      INFO: 1
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - socket
+
+  dozzle:
+    image: amir20/dozzle:v11.5.0
+    restart: unless-stopped
+    depends_on:
+      - socket-proxy
+    environment:
+      # DOCKER_HOST rather than DOZZLE_REMOTE_HOST, so Dozzle treats the proxy
+      # as its local Docker, which its healthcheck needs.
+      DOCKER_HOST: tcp://socket-proxy:2375
+      DOZZLE_HOSTNAME: alpine
+      DOZZLE_NO_ANALYTICS: "true"
+      # Settings come from here, not from the UI (which would keep them in
+      # its own volume, outside git).
+      DOZZLE_DISABLE_SETUP_WIZARD: "true"
+    ports:
+      - 127.0.0.1:8080:8080
+    networks:
+      - socket
+      - default
+    healthcheck:
+      test: ["CMD", "/dozzle", "healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+networks:
+  # Only Dozzle can reach the proxy.
+  socket:
+    internal: true

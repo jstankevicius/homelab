@@ -1,6 +1,14 @@
 #!/bin/sh
 set -e
 
+# DNS for the static address in /etc/network/interfaces. This can't live in
+# root/: alpine-make-rootfs replaces resolv.conf during the build. musl asks
+# all nameservers at once, so the fallback costs nothing when the router works.
+cat > /etc/resolv.conf <<EOF
+nameserver 192.168.1.1
+nameserver 1.1.1.1
+EOF
+
 rc-update add sysfs sysinit
 rc-update add devfs sysinit
 rc-update add dmesg sysinit
@@ -20,38 +28,19 @@ rc-update add syslog boot
 rc-update add klogd boot
 rc-update add networking boot
 rc-update add seedrng boot
-rc-update add zfs-import boot
-rc-update add zfs-mount boot
-rc-update add tler boot
+rc-update add hwwatchdog boot
+rc-update add boot-health boot
 
 rc-update add mount-ro shutdown
 rc-update add killprocs shutdown
 
 rc-update add acpid default
-rc-update add cronie default
+rc-update add crond default
 rc-update add local default
 rc-update add openntpd default
-rc-update add smartd default
-rc-update add zfs-zed default
 rc-update add sshd default
 rc-update add tailscale default
-rc-update add iliad default
-rc-update add srvmonitor default
-rc-update add ksmbd default
-
-adduser -h /dev/null -s /sbin/nologin -D -H -u 1000 filippo
-chpasswd -e <<'EOF'
-root:$6$twsDxnP.TG2M8J4l$7lte7E/ImK4UwoursD7qQCC7XMUothIDb9FTH1MncxYbGQDUQPkC/9pxleTwPxEs3nbatApszxuwc4yj6ucdX1
-EOF
-
-sed -i 's/^ ?-nobackups/-nobackups/' /etc/joe/joerc
-sed -i 's/^ ?-nodeadjoe/-nodeadjoe/' /etc/joe/joerc
-
-# For zpool-import. https://abyssdomain.expert/@filippo/113382158651811946
-zgenhostid 000f300d
-
-# Remove the human-unfriendly /dev/disk/by-id WWN symlinks.
-# https://github.com/eudev-project/eudev/issues/289
-cat /usr/lib/udev/rules.d/60-persistent-storage.rules | \
-    grep -v 'SYMLINK+="disk/by-id/nvme-$attr{wwid}' | \
-    grep -v 'SYMLINK+="disk/by-id/wwn-' > /etc/udev/rules.d/60-persistent-storage.rules
+rc-update add tailscale-login default
+rc-update add docker default
+rc-update add compose default
+rc-update add tailscale-serve default

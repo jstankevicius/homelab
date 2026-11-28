@@ -1,0 +1,11 @@
+# Shell globs of paths under /etc that `sysconf status` never reports as
+# untracked changes: files that are generated at boot or managed by tools.
+/etc/resolv.conf
+/etc/mtab
+/etc/ssh/ssh_host_*
+/etc/apk/*
+/etc/docker/key.json
+/etc/*-
+/etc/*.apk-new
+/etc/*/*.apk-new
+/etc/resolv.pre-tailscale-backup.conf

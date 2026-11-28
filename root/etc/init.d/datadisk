@@ -1,0 +1,14 @@
+#!/sbin/openrc-run
+# shellcheck shell=sh
+
+description="Check that the persistent data disk is mounted"
+
+depend() {
+    need localmount
+}
+
+start() {
+    ebegin "Checking that /data is mounted"
+    mountpoint -q /data
+    eend $? "/data is not mounted: refusing to put Docker on the RAM disk"
+}

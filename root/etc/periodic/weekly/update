@@ -1,0 +1,23 @@
+#!/bin/sh
+# Weekly rebuild, for Alpine security fixes and whatever's on the branch, then
+# a reboot into it as a trial: boot-health falls back if it doesn't work.
+# Runs Saturdays at 03:00 (Alpine's default root crontab). update skips the
+# rebuild if there are changes a reboot would lose.
+LOG=/data/update.log
+
+if ! mountpoint -q /data; then
+    logger -t update "weekly update skipped: /data is not mounted"
+    exit 1
+fi
+if [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 1048576 ]; then
+    mv "$LOG" "$LOG.1"
+fi
+{
+    echo "=== weekly update, $(date)"
+    if update --reboot; then
+        echo "=== done"
+    else
+        echo "=== failed"
+        logger -t update "weekly update failed, see $LOG"
+    fi
+} >> "$LOG" 2>&1

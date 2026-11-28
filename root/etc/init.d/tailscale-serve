@@ -1,0 +1,50 @@
+#!/sbin/openrc-run
+# shellcheck shell=sh
+
+description="Publish local services on the tailnet, as listed in /etc/tailscale/serve"
+
+: "${config:=/etc/tailscale/serve}"
+
+depend() {
+    need tailscale
+    after tailscale-login
+}
+
+backend_state() {
+    tailscale status --json 2>/dev/null |
+        sed -n 's/.*"BackendState": *"\([A-Za-z]*\)".*/\1/p' | head -n 1
+}
+
+start() {
+    ebegin "Waiting for Tailscale to connect"
+    i=0
+    while [ "$(backend_state)" != Running ]; do
+        i=$((i + 1))
+        if [ $i -ge 60 ]; then
+            eend 0
+            ewarn "Tailscale isn't connected: not publishing anything. Once it is: rc-service tailscale-serve restart"
+            return 0
+        fi
+        sleep 1
+    done
+    eend 0
+
+    # Start from nothing, so entries removed from the file go away too.
+    tailscale serve reset > /dev/null 2>&1
+
+    grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "$config" | while read -r args; do
+        ebegin "tailscale serve $args"
+        # A timeout, because serve waits for a click in the admin console when
+        # HTTPS isn't enabled for the tailnet.
+        # shellcheck disable=SC2086
+        timeout 30 tailscale serve --bg $args > /dev/null
+        eend $? "failed: is HTTPS enabled for the tailnet?"
+    done
+    return 0
+}
+
+stop() {
+    ebegin "Removing tailscale serve config"
+    tailscale serve reset > /dev/null 2>&1
+    eend 0
+}

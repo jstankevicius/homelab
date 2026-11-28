@@ -1,0 +1,93 @@
+#!/bin/sh
+# update: build a new image on this server from the latest repo, and install
+# it for a trial boot. If it doesn't come up healthy, the server falls back to
+# the image it's running now.
+set -eu
+
+REPO=/data/homelab
+KEEP_IMAGES=3
+
+REMOTE=
+BRANCH=main
+# shellcheck source=/dev/null
+. /etc/sysconf.conf
+
+usage() {
+    cat <<EOF
+Usage: update [--reboot] [--force]
+
+Pulls $BRANCH into $REPO (cloning it the first time), builds a new image
+and installs it for a trial boot.
+
+  --reboot  reboot into the new image when it's installed
+  --force   update even if there are changes a reboot would lose
+
+Secrets come from $REPO/secrets. The first run creates it from the
+secrets in the running image; after that, edit the files there.
+EOF
+}
+
+die() { echo "update: $*" >&2; exit 1; }
+
+reboot= force=
+for arg in "$@"; do
+    case $arg in
+        --reboot) reboot=1 ;;
+        --force) force=1 ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; exit 1 ;;
+    esac
+done
+
+exec 9> /run/update.lock
+flock -n 9 || die "another update is already running"
+
+mountpoint -q /data || die "/data is not mounted"
+[ -n "$REMOTE" ] || die "no REMOTE set in /etc/sysconf.conf"
+
+# Live edits that aren't in the repo would be gone after the reboot: both
+# tracked files and other changes under /etc.
+if [ -z "$force" ] && ! sysconf unsaved >&2; then
+    die "save these changes first: sysconf add and push them, or list files
+that are expected to change in /etc/sysconf/ignore. --force skips this check."
+fi
+
+if [ -d "$REPO/.git" ]; then
+    echo "Pulling $BRANCH"
+    git -C "$REPO" fetch -q origin "$BRANCH"
+    git -C "$REPO" checkout -q "$BRANCH"
+    git -C "$REPO" merge -q --ff-only "origin/$BRANCH" ||
+        die "$REPO has commits that aren't on origin/$BRANCH: push or drop them"
+else
+    echo "Cloning $REMOTE into $REPO"
+    git clone -q --branch "$BRANCH" "$REMOTE" "$REPO"
+fi
+
+if [ ! -d "$REPO/secrets" ]; then
+    echo "Creating $REPO/secrets from the running image"
+    (umask 077 && mkdir "$REPO/secrets")
+    while read -r p; do
+        [ -n "$p" ] || continue
+        mkdir -p "$REPO/secrets${p%/*}"
+        cp -p "$p" "$REPO/secrets$p"
+        echo "  $p"
+    done < /usr/share/sysconf/secrets
+fi
+
+cd "$REPO"
+SYSCONF_REMOTE=$REMOTE SYSCONF_BRANCH=$BRANCH ./alpine build
+image=$(ls -1 images | sort | tail -n 1)
+install-image "images/$image"
+
+# Old builds pile up on the data disk.
+ls -1 images | sort | awk -v keep="$KEEP_IMAGES" '{ a[NR] = $0 }
+    END { for (i = 1; i <= NR - keep; i++) print a[i] }' | while read -r old; do
+    rm -f "images/$old"
+done
+
+if [ -n "$reboot" ]; then
+    echo "Rebooting into $image"
+    reboot
+else
+    echo "Run reboot to switch to $image. Afterwards, boot-health status shows how the trial went."
+fi

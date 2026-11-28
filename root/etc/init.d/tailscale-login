@@ -1,0 +1,45 @@
+#!/sbin/openrc-run
+# shellcheck shell=sh
+
+description="Log in to Tailscale with the baked-in auth key, if needed"
+
+: "${authkey:=/etc/tailscale/authkey}"
+
+depend() {
+    need tailscale
+}
+
+backend_state() {
+    tailscale status --json 2>/dev/null |
+        sed -n 's/.*"BackendState": *"\([A-Za-z]*\)".*/\1/p' | head -n 1
+}
+
+start() {
+    ebegin "Waiting for tailscaled"
+    i=0
+    while state=$(backend_state); [ -z "$state" ] || [ "$state" = NoState ]; do
+        i=$((i + 1))
+        if [ $i -ge 30 ]; then
+            eend 1 "tailscaled did not become ready"
+            return 1
+        fi
+        sleep 1
+    done
+    eend 0
+
+    # Only a node without saved credentials needs the key. Anything else
+    # (Running, Starting, or Stopped by `tailscale down`) is left alone.
+    if [ "$state" != NeedsLogin ]; then
+        einfo "Tailscale is $state; not logging in"
+        return 0
+    fi
+    if [ ! -s "$authkey" ]; then
+        ewarn "Tailscale needs a login, but $authkey is missing: run tailscale up"
+        return 0
+    fi
+
+    ebegin "Logging in to Tailscale"
+    # shellcheck disable=SC2086
+    tailscale up --auth-key="file:$authkey" --timeout=60s $TAILSCALE_UP_OPTS
+    eend $?
+}
